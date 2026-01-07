@@ -71,20 +71,280 @@ const checkoutUrl = `${baseUrl}/checkout?token=${token}`;
 // http://total-gateway-frontend-test-route-pry-total.apps.ocp-pruebas.syc.loc/checkout?token=ENCRYPTED_TOKEN_HERE
 ```
 
-### 3. Función Completa
+## Funciones de Encriptación y Desencriptación (Node.js)
 
-```typescript
-import { generateCheckoutToken, generateCheckoutUrl } from '@/src/lib/utils/token-generator';
-import { CheckoutTokenPayload } from '@/src/lib/types/checkout.types';
+### Implementación Completa
 
-function crearUrlCheckout(payload: CheckoutTokenPayload): string {
-  const baseUrl = 'http://total-gateway-frontend-test-route-pry-total.apps.ocp-pruebas.syc.loc';
-  return generateCheckoutUrl(baseUrl, payload);
+```javascript
+const crypto = require('crypto');
+
+// Constantes de configuración
+const ALGORITHM = 'aes-256-gcm';
+const KEY_LENGTH = 32; // 256 bits
+const IV_LENGTH = 12; // 96 bits
+const AUTH_TAG_LENGTH = 16; // 128 bits
+const SALT_LENGTH = 32;
+const PBKDF2_ITERATIONS = 100000;
+
+/**
+ * Deriva una clave criptográfica usando PBKDF2
+ */
+function deriveKey(secret, salt) {
+  return crypto.pbkdf2Sync(secret, salt, PBKDF2_ITERATIONS, KEY_LENGTH, 'sha256');
 }
 
-// Uso:
-const url = crearUrlCheckout(payload);
-// Enviar esta URL al cliente por email, SMS, etc.
+/**
+ * Encripta un objeto usando AES-256-GCM
+ * @param {object} data - Objeto a encriptar
+ * @param {string} encryptionSecret - Clave secreta de encriptación
+ * @returns {string} Token encriptado en Base64 URL-safe
+ */
+function encrypt(data, encryptionSecret) {
+  // Validar que la clave tenga al menos 32 caracteres
+  if (!encryptionSecret || encryptionSecret.length < 32) {
+    throw new Error('ENCRYPTION_SECRET must be at least 32 characters');
+  }
+
+  // Agregar timestamp interno para validación de expiración
+  const payload = {
+    ...data,
+    _timestamp: Date.now(),
+  };
+
+  const plaintext = JSON.stringify(payload);
+
+  // Generar salt e IV aleatorios
+  const salt = crypto.randomBytes(SALT_LENGTH);
+  const iv = crypto.randomBytes(IV_LENGTH);
+
+  // Derivar clave de encriptación
+  const key = deriveKey(encryptionSecret, salt);
+
+  // Crear cipher con AES-256-GCM
+  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
+
+  // Encriptar a string hexadecimal
+  let ciphertext = cipher.update(plaintext, 'utf8', 'hex');
+  ciphertext += cipher.final('hex');
+
+  // Obtener tag de autenticación
+  const authTag = cipher.getAuthTag();
+
+  // Combinar componentes: [salt(32) + iv(12) + authTag(16) + ciphertext]
+  const combined = Buffer.concat([salt, iv, authTag, Buffer.from(ciphertext, 'hex')]);
+
+  // Codificar en Base64 URL-safe
+  return combined.toString('base64url');
+}
+
+/**
+ * Desencripta un token y retorna el objeto original
+ * @param {string} encryptedToken - Token encriptado en Base64 URL-safe
+ * @param {string} encryptionSecret - Clave secreta de encriptación
+ * @returns {object} Objeto desencriptado (sin el timestamp interno)
+ */
+function decrypt(encryptedToken, encryptionSecret) {
+  // Validar que la clave tenga al menos 32 caracteres
+  if (!encryptionSecret || encryptionSecret.length < 32) {
+    throw new Error('ENCRYPTION_SECRET must be at least 32 characters');
+  }
+
+  try {
+    // Decodificar de Base64 URL-safe
+    const combined = Buffer.from(encryptedToken, 'base64url');
+
+    // Extraer componentes (sin validar longitud mínima, igual que la implementación real)
+    const salt = combined.subarray(0, SALT_LENGTH);
+    const iv = combined.subarray(SALT_LENGTH, SALT_LENGTH + IV_LENGTH);
+    const authTag = combined.subarray(
+      SALT_LENGTH + IV_LENGTH,
+      SALT_LENGTH + IV_LENGTH + AUTH_TAG_LENGTH
+    );
+    const ciphertext = combined.subarray(SALT_LENGTH + IV_LENGTH + AUTH_TAG_LENGTH);
+
+    // Derivar la misma clave usando el salt extraído
+    const key = deriveKey(encryptionSecret, salt);
+
+    // Crear decipher
+    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+    decipher.setAuthTag(authTag);
+
+    // Desencriptar
+    let plaintext = decipher.update(ciphertext, undefined, 'utf8');
+    plaintext += decipher.final('utf8');
+
+    // Parsear JSON
+    const payload = JSON.parse(plaintext);
+
+    // Remover timestamp interno del objeto retornado
+    const { _timestamp, ...data } = payload;
+
+    return data;
+  } catch (error) {
+    // Retornar error genérico (no exponer vectores de ataque)
+    throw new Error('Invalid or corrupted token');
+  }
+}
+
+/**
+ * Desencripta un token con validación de expiración
+ * @param {string} encryptedToken - Token encriptado en Base64 URL-safe
+ * @param {string} encryptionSecret - Clave secreta de encriptación
+ * @param {number} maxAgeMs - Tiempo máximo de validez en milisegundos (default: 10 minutos)
+ * @returns {object} Objeto desencriptado (sin el timestamp interno)
+ */
+function decryptWithExpiration(encryptedToken, encryptionSecret, maxAgeMs = 10 * 60 * 1000) {
+  // Validar que la clave tenga al menos 32 caracteres
+  if (!encryptionSecret || encryptionSecret.length < 32) {
+    throw new Error('ENCRYPTION_SECRET must be at least 32 characters');
+  }
+
+  try {
+    // Decodificar de Base64 URL-safe
+    const combined = Buffer.from(encryptedToken, 'base64url');
+
+    // Validar longitud mínima
+    const minLength = SALT_LENGTH + IV_LENGTH + AUTH_TAG_LENGTH;
+    if (combined.length < minLength) {
+      throw new Error(`Token too short: expected at least ${minLength} bytes`);
+    }
+
+    // Extraer componentes
+    const salt = combined.subarray(0, SALT_LENGTH);
+    const iv = combined.subarray(SALT_LENGTH, SALT_LENGTH + IV_LENGTH);
+    const authTag = combined.subarray(
+      SALT_LENGTH + IV_LENGTH,
+      SALT_LENGTH + IV_LENGTH + AUTH_TAG_LENGTH
+    );
+    const ciphertext = combined.subarray(SALT_LENGTH + IV_LENGTH + AUTH_TAG_LENGTH);
+
+    // Derivar la misma clave usando el salt extraído
+    const key = deriveKey(encryptionSecret, salt);
+
+    // Crear decipher
+    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+    decipher.setAuthTag(authTag);
+
+    // Desencriptar
+    let plaintext = decipher.update(ciphertext, undefined, 'utf8');
+    plaintext += decipher.final('utf8');
+
+    // Parsear JSON
+    const payload = JSON.parse(plaintext);
+
+    // Validar que el timestamp exista
+    if (!payload._timestamp || typeof payload._timestamp !== 'number') {
+      throw new Error('Token missing timestamp');
+    }
+
+    // Validar expiración
+    const age = Date.now() - payload._timestamp;
+    if (age > maxAgeMs) {
+      throw new Error('Token expired');
+    }
+
+    if (age < 0) {
+      // Token del futuro - posible manipulación del reloj
+      throw new Error('Token timestamp invalid');
+    }
+
+    // Remover timestamp interno del objeto retornado
+    const { _timestamp, ...data } = payload;
+
+    return data;
+  } catch (error) {
+    // Verificar si es un error de expiración (seguro de exponer)
+    if (error instanceof Error) {
+      if (error.message === 'Token expired') {
+        throw new Error('Token has expired. Please generate a new payment link.');
+      }
+      if (error.message === 'Token timestamp invalid') {
+        throw new Error('Token validation failed.');
+      }
+    }
+
+    // Error genérico para otros fallos
+    throw new Error('Invalid or corrupted token');
+  }
+}
+
+// Exportar funciones
+module.exports = {
+  encrypt,
+  decrypt,
+  decryptWithExpiration,
+};
+```
+
+### Ejemplo de Uso
+
+```javascript
+const { encrypt, decrypt, decryptWithExpiration } = require('./encryption');
+
+// Configurar la clave de encriptación
+const ENCRYPTION_SECRET =
+  process.env.ENCRYPTION_SECRET ||
+  'dev_secret_key_for_testing_only_do_not_use_in_production_change_me';
+
+// Datos del pago
+const payload = {
+  idParametro: 139,
+  idCliente: 905,
+  referencia: 'ORD-1234567890',
+  idTransaccion: 'TXN-1234567890',
+  descripcionPago: 'Pago de ejemplo',
+  nombrePagador: 'Juan Pérez',
+  tipoPagador: 'N',
+  tipoIdentificacion: 'CC',
+  identificacion: '1234567890',
+  email: 'usuario@example.com',
+  telefono: '3001234567',
+  valorTotal: '50000',
+  iva: '9500',
+  codigoBanco: '',
+  urlRetorno: 'https://tu-sitio.com/retorno',
+  dispersion: [
+    {
+      palabraClave: 'RECAUDO_TRANSITO_BUCARAMANGA',
+      referencia: 'REF-001',
+      liquidacion: 'LIQ-001',
+      entityCode: 'ENT001',
+      serviceCode: 'SRV001',
+      tipoValor: 'FIJO',
+      valor: '50000',
+      impuesto: '9500',
+      descripcion: 'TRANSITO',
+    },
+  ],
+  ipPagador: '192.168.1.1',
+  userAgent: 'Mozilla/5.0...',
+  informacionAdicional: [],
+};
+
+// Generar token
+const token = encrypt(payload, ENCRYPTION_SECRET);
+console.log('Token generado:', token);
+
+// Construir URL completa
+const baseUrl = 'http://total-gateway-frontend-test-route-pry-total.apps.ocp-pruebas.syc.loc';
+const checkoutUrl = `${baseUrl}/checkout?token=${token}`;
+console.log('URL de checkout:', checkoutUrl);
+
+// Desencriptar token (sin validación de expiración)
+try {
+  const decrypted = decrypt(token, ENCRYPTION_SECRET);
+  console.log('Datos desencriptados:', decrypted);
+} catch (error) {
+  console.error('Error al desencriptar:', error.message);
+}
+
+// Desencriptar token (con validación de expiración - 10 minutos)
+try {
+  const decrypted = decryptWithExpiration(token, ENCRYPTION_SECRET, 10 * 60 * 1000);
+  console.log('Datos desencriptados:', decrypted);
+} catch (error) {
+  console.error('Error al desencriptar:', error.message);
+}
 ```
 
 ## Generación Interna del Token
